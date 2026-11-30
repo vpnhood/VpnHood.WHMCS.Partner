@@ -42,6 +42,12 @@ What this means in practice:
   Play / Apple developer accounts, under your brand, because the stores tie in-app
   products and payouts to the publisher account. You can publish them yourself,
   or VpnHood can do it for you as a separate service.
+- **Your app's ids follow VpnHood's rule.** Choose one base before the first
+  release: your domain reversed, then the app's name, such as `com.example.myvpn`.
+  Every build adds its platform and store to it, as VpnHood's own apps do:
+  `com.example.myvpn.android` on Google Play, `com.example.myvpn.android.web` for
+  the APK on your website, `com.example.myvpn.ios` on the App Store. The stores
+  key your listings on these ids, so they never change.
 - **You track upstream releases.** Your build inherits engine fixes by rebuilding
   on new VpnHood releases; the LGPL terms travel with the code.
 - **Customers sign in, or type their code.** A customer signs in to your app and
