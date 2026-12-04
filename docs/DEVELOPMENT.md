@@ -231,6 +231,30 @@ running at once. Hence:
    advertises `idempotency-v1`: an older Hub has no `linkOrder`, and answers it with `404`
    rather than buying.
 
+## A call the Hub never answered is sent once more
+
+`HubClient::call` sends a failed call again, once, 3 s later (`RETRY_DELAY_SECONDS`), only when
+the Hub itself never answered it and the connector can repeat the request (`worthRetry`):
+
+1. **The request never went out**: a name lookup, connect or TLS error, or the 10 s connect
+   timeout, before cURL reached pre-transfer (`PRE_REQUEST_ERRORS`). Nothing reached the Hub, so
+   any action goes again.
+2. **It went out, and a gateway's 5xx page came back** instead of the Hub's JSON (a web server
+   restarting behind the proxy, a timeout at the proxy), **or the exchange was cut off** (nothing
+   came back, a reset, an answer cut short: `INTERRUPTED_ERRORS`): the Hub may
+   have run it, so only an action it answers the same when repeated: reads, `renew`, `refund`,
+   `terminate` (`REPEATABLE_ACTIONS`), and `order` / `linkOrder` when the request carries the
+   service's `idempotencyKey` and the Hub advertises `idempotency-v1`. Not `suspend` or
+   `unsuspend`: a late repeat could undo the opposite action taken meanwhile.
+
+Never again: the Hub's own error (its JSON envelope, any status), a 4xx page, any other cURL
+error (a certificate the client refuses fails the same way every time), an action in neither list. The whole call, retry included, has 60 s
+(`CALL_SECONDS`): a payment that provisions on the spot waits for it, so the retry gets what the
+first attempt left, and none when less than the connect timeout is left. Each retry is written to
+the activity log; when both attempts fail, the error ends with "(tried twice, 3 s apart)", and
+`wasSent()` is true if either attempt may have reached the Hub. Test:
+`VpnHood.WHMCS/tests/integration/connector-retry.test.sh`, against a fake Hub on the dev box.
+
 ## Upstream Hub API contract (must match VpnHood.WHMCS)
 
 `POST <hub>/modules/addons/vpnhoodpartnerhub/api.php`, JSON body `{ "action", ... }`,
