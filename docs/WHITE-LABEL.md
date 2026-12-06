@@ -26,7 +26,8 @@ premium code to your customer. You set retail prices; the margin is yours.
 This is the connector's core and is fully covered by the [README](../README.md):
 install `vpnhoodpartner.zip`, configure your API key/secret, sync or create
 products at your prices. Your customers buy on your site, receive a premium code
-in their client area, and redeem it in a VpnHood-compatible client app.
+in their client area, and redeem it in the app it is for: a code works only in the
+apps of its brand ([Your brand's codes](#your-brands-codes)).
 
 Everything your customer sees — the storefront, invoices, emails, support — is
 your brand. VpnHood never appears in the transaction.
@@ -59,6 +60,19 @@ What this means in practice:
 
 Talk to VpnHood before starting a branded app: the team will point you at the
 right app template and the branding surface for your case.
+
+## Your brand's codes
+
+A premium code works only in the apps of its brand. When your app is set up, ask
+your provider for its brand ID and a grant to sell that brand. A provider can grant
+the same brand to multiple resellers.
+
+- **You can sell any brand granted to your account.** Select the brand on each
+  product's **Module Settings** tab. Product sync can create products for your granted
+  brands, including the default when your provider grants it. [Brands](../README.md#brands-whose-apps-a-products-codes-work-in)
+- **Codes you sold before your app** stay VpnHood's and keep working in VpnHood's
+  apps.
+- **A code typed into an app outside its brand** is refused.
 
 ## Sign-in in your apps
 
@@ -141,8 +155,9 @@ In outline, both follow the same shape:
    The addon registers its own bookkeeping payment gateway, *In-App Purchase*, and
    keeps it off your order form.
 2. **Catalog tab**: map each store product (and base plan) to one of your
-   connector products. The mapping decides what gets provisioned — an unmapped
-   store product is refused rather than guessed at.
+   connector products with the same brand ID as the app. Set the ID on the app in
+   the IAP addon's **Apps** tab, and select that brand on each connector product.
+   An unmapped store product or a brand mismatch stops new fulfillment.
 3. Store purchases now appear under **Purchases**, with every webhook recorded
    under **Events**.
 

@@ -197,26 +197,46 @@ function vpnhoodpartnerconfig_loadHubClient(): void
 // ------------------------------------------------------- local product lookups
 
 /**
- * Every local product already wired to the connector, keyed by its upstream ref
- * (`configoption1`). This is the same key `_CreateAccount` sends to the Hub, so it
- * is exactly what decides whether a Hub product "exists here" yet.
+ * Every local product already wired to the connector for one brand, keyed by its upstream ref
+ * (`configoption1`). The ref and the brand (`configoption2`, empty for the provider's default) are
+ * what `_CreateAccount` sends to the Hub, so they decide whether a Hub product "exists here" yet:
+ * the same upstream product sold for two brands is two local products.
  *
  * @return array<string, object> ref => tblproducts row
  */
-function vpnhoodpartnerconfig_localProductsByRef(): array
+function vpnhoodpartnerconfig_localProductsByRef(string $brandId, string $defaultBrandId): array
 {
     $rows = Capsule::table('tblproducts')
         ->where('servertype', VPNHOODPARTNERCONFIG_SERVER_MODULE)
-        ->get(['id', 'gid', 'name', 'paytype', 'hidden', 'configoption1']);
+        ->get(['id', 'gid', 'name', 'paytype', 'hidden', 'configoption1', 'configoption2']);
 
     $byRef = [];
     foreach ($rows as $row) {
         $ref = trim((string) $row->configoption1);
-        if ($ref !== '') {
+        $saved = trim((string) $row->configoption2);
+        if ($ref !== '' && ($saved === $brandId || ($saved === '' && $brandId === $defaultBrandId))) {
             $byRef[$ref] = $row;
         }
     }
     return $byRef;
+}
+
+/**
+ * The choices granted by the Hub. A legacy Hub offers only the implicit default.
+ *
+ * @return array<string, string> brandId => name
+ */
+function vpnhoodpartnerconfig_brands(?array $catalog): array
+{
+    if ($catalog === null) {
+        return ['' => 'Provider default'];
+    }
+    $names = [];
+    foreach ($catalog['brands'] ?? [] as $brand) {
+        $id = (string) $brand['brandId'];
+        $names[$id] = (string) $brand['name'] . ($id === $catalog['defaultBrandId'] ? ' (provider default)' : '');
+    }
+    return $names;
 }
 
 /** Product groups to offer as the destination for created products. */
@@ -338,13 +358,16 @@ function vpnhoodpartnerconfig_pricingPayload(array $upstream): array
  *    setting would produce a product whose orders always fail. (AddProduct ignores
  *    `allowqty` anyway on WHMCS 9.0.3.)
  *
+ * A product of one of the partner's own brands is named with it, so the two products of one
+ * upstream product tell apart.
+ *
  * @return int the new product id
  * @throws RuntimeException
  */
-function vpnhoodpartnerconfig_createProduct(array $upstream, int $groupId): int
+function vpnhoodpartnerconfig_createProduct(array $upstream, int $groupId, string $brandId, string $brandName): int
 {
     $ref = (string) $upstream['downstreamRef'];
-    $name = vpnhoodpartnerconfig_upstreamName($upstream, $ref);
+    $name = vpnhoodpartnerconfig_upstreamName($upstream, $ref) . ($brandId !== '' ? ' — ' . $brandName : '');
 
     $result = localAPI('AddProduct', [
         'type'          => 'other',
@@ -357,6 +380,7 @@ function vpnhoodpartnerconfig_createProduct(array $upstream, int $groupId): int
         'autosetup'     => 'payment',
         'module'        => VPNHOODPARTNERCONFIG_SERVER_MODULE,
         'configoption1' => $ref,
+        'configoption2' => $brandId,
         'pricing'       => vpnhoodpartnerconfig_pricingPayload($upstream),
     ]);
 
@@ -374,11 +398,13 @@ function vpnhoodpartnerconfig_createProduct(array $upstream, int $groupId): int
  * Create-only by design: it never edits or deletes an existing product (WHMCS 9 has
  * no DeleteProduct API either), so re-running it is safe and can only ever add.
  *
- * @param array<int, array> $upstreamProducts products from the Hub, keyed by ref
- * @param string[]          $selectedRefs     refs the admin ticked
+ * @param array<int, array>     $upstreamProducts products from the Hub, keyed by ref
+ * @param string[]              $selectedRefs     refs the admin ticked
+ * @param array<string, string> $brands           the brands the Hub offers (vpnhoodpartnerconfig_brands)
  * @return array{created: array<int, string>, skipped: int, errors: string[]}
  */
-function vpnhoodpartnerconfig_syncProducts(array $upstreamProducts, array $selectedRefs, int $groupId): array
+function vpnhoodpartnerconfig_syncProducts(array $upstreamProducts, array $selectedRefs, int $groupId,
+    array $brands, string $brandId, string $defaultBrandId): array
 {
     if ($groupId <= 0) {
         throw new RuntimeException('Please choose the product group to create the products in.');
@@ -386,8 +412,12 @@ function vpnhoodpartnerconfig_syncProducts(array $upstreamProducts, array $selec
     if (!Capsule::table('tblproductgroups')->where('id', $groupId)->exists()) {
         throw new RuntimeException('That product group no longer exists.');
     }
+    // never a product of a brand the Hub did not just offer, whatever the form posted
+    if (!isset($brands[$brandId])) {
+        throw new RuntimeException('Unknown brand — reload the page and retry.');
+    }
 
-    $existing = vpnhoodpartnerconfig_localProductsByRef();
+    $existing = vpnhoodpartnerconfig_localProductsByRef($brandId, $defaultBrandId);
     $created = [];
     $skipped = 0;
     $errors = [];
@@ -405,8 +435,9 @@ function vpnhoodpartnerconfig_syncProducts(array $upstreamProducts, array $selec
             continue;
         }
         try {
-            $pid = vpnhoodpartnerconfig_createProduct($upstreamProducts[$ref], $groupId);
-            $created[$pid] = vpnhoodpartnerconfig_upstreamName($upstreamProducts[$ref], $ref);
+            $pid = vpnhoodpartnerconfig_createProduct($upstreamProducts[$ref], $groupId, $brandId, $brands[$brandId]);
+            $created[$pid] = vpnhoodpartnerconfig_upstreamName($upstreamProducts[$ref], $ref)
+                . ($brandId !== '' ? ' — ' . $brands[$brandId] : '');
         } catch (Throwable $e) {
             $errors[] = $e->getMessage();
         }
@@ -428,6 +459,8 @@ function vpnhoodpartnerconfig_output($vars)
     // Load the upstream catalogue first: it is both the page's content and the
     // authority for what a POST is allowed to create.
     $upstreamProducts = [];
+    $brands = [];
+    $defaultBrandId = '';
     $balanceLine = '';
     $hubError = '';
     try {
@@ -439,6 +472,9 @@ function vpnhoodpartnerconfig_output($vars)
                 $upstreamProducts[$ref] = $product;
             }
         }
+        $catalog = $hub->brands();
+        $brands = vpnhoodpartnerconfig_brands($catalog);
+        $defaultBrandId = (string) ($catalog['defaultBrandId'] ?? '');
         try {
             $balance = $hub->call('getBalance');
             $balanceLine = 'Credit balance: <b>' . htmlspecialchars(
@@ -451,6 +487,8 @@ function vpnhoodpartnerconfig_output($vars)
     } catch (Throwable $e) {
         $hubError = $e->getMessage();
     }
+    $initialBrand = isset($brands[$defaultBrandId]) ? $defaultBrandId : (string) array_key_first($brands);
+    $brandId = trim((string) ($_REQUEST['brand'] ?? $initialBrand));
 
     // -- Handle the sync POST ------------------------------------------------
     if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && ($_POST['do'] ?? '') === 'sync') {
@@ -463,7 +501,8 @@ function vpnhoodpartnerconfig_output($vars)
             if (!$refs) {
                 throw new RuntimeException('No products were selected.');
             }
-            $result = vpnhoodpartnerconfig_syncProducts($upstreamProducts, $refs, (int) ($_POST['gid'] ?? 0));
+            $result = vpnhoodpartnerconfig_syncProducts($upstreamProducts, $refs, (int) ($_POST['gid'] ?? 0),
+                $brands, $brandId, $defaultBrandId);
 
             if ($result['created']) {
                 $links = [];
@@ -511,7 +550,8 @@ function vpnhoodpartnerconfig_output($vars)
         echo '<p class="text-muted">' . $balanceLine . '</p>';
     }
 
-    vpnhoodpartnerconfig_renderSyncForm($modulelink, $upstreamProducts);
+    vpnhoodpartnerconfig_renderSyncForm($modulelink, $upstreamProducts, $brands,
+        isset($brands[$brandId]) ? $brandId : $initialBrand, $defaultBrandId);
 }
 
 /**
@@ -552,10 +592,13 @@ function vpnhoodpartnerconfig_versionLine(): string
 }
 
 /**
- * Render the upstream catalogue with a per-product "exists here?" status and a
- * one-click create for the missing ones.
+ * Render the upstream catalogue for one brand with a per-product "exists here?" status and a
+ * one-click create for the missing ones. The reseller selects from the brands granted to its account.
+ *
+ * @param array<string, string> $brands brandId => name (vpnhoodpartnerconfig_brands)
  */
-function vpnhoodpartnerconfig_renderSyncForm(string $modulelink, array $upstreamProducts): void
+function vpnhoodpartnerconfig_renderSyncForm(string $modulelink, array $upstreamProducts, array $brands,
+    string $brandId, string $defaultBrandId): void
 {
     echo '<h3>Upstream Products</h3>';
 
@@ -563,13 +606,27 @@ function vpnhoodpartnerconfig_renderSyncForm(string $modulelink, array $upstream
         echo '<div class="alert alert-info">Your provider has not mapped any products to your account yet.</div>';
         return;
     }
+    if (!$brands) {
+        echo '<div class="alert alert-info">Your provider has not granted your account any brands yet.</div>';
+        return;
+    }
 
-    $existing = vpnhoodpartnerconfig_localProductsByRef();
+    if (count($brands) > 1) {
+        echo '<p>Brand: ';
+        foreach ($brands as $id => $name) {
+            echo '<a href="' . htmlspecialchars($modulelink . '&brand=' . rawurlencode((string) $id)) . '" class="btn btn-sm '
+                . ((string) $id === $brandId ? 'btn-primary' : 'btn-default') . '">' . htmlspecialchars($name) . '</a> ';
+        }
+        echo '</p><p class="text-muted">A key works only in the apps of the selected brand.</p>';
+    }
+
+    $existing = vpnhoodpartnerconfig_localProductsByRef($brandId, $defaultBrandId);
     $missing = array_diff_key($upstreamProducts, $existing);
 
     echo '<form method="post" action="' . htmlspecialchars($modulelink) . '">';
     echo vpnhoodpartnerconfig_csrfField();
     echo '<input type="hidden" name="do" value="sync">';
+    echo '<input type="hidden" name="brand" value="' . htmlspecialchars($brandId) . '">';
 
     echo '<table class="table table-striped"><thead><tr>'
         . '<th style="width:2em"></th><th>Upstream Product</th><th>Payment Type</th>'

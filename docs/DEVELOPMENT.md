@@ -139,7 +139,7 @@ Covered by `tests/integration/sync-products.test.sh` in the **VpnHood.WHMCS** re
 
 | WHMCS hook | Hub action | Notes |
 |------------|-----------|-------|
-| `_CreateAccount` | `order` (or `linkOrder`) | sends the service's `billingCycle`, its id as `customerReference` and its `idempotencyKey`; stores `upstreamOrderId` + `accessCode` + `accessTokenId` |
+| `_CreateAccount` | `order` or `linkOrder`; `orderForBrand` or `linkOrderForBrand` for an explicit brand | sends `billingCycle`, the service id as `customerReference`, its `idempotencyKey`, and the saved brand ID if explicit; stores `upstreamOrderId` + `accessCode` + `accessTokenId` |
 | `_Renew` | `renew` | pays one upstream cycle from partner credit, or nothing when a full cycle is already paid (`current`) |
 | `_SuspendAccount` | `suspend` | forwards WHMCS's `suspendreason` upstream as `suspendReason` |
 | `_UnsuspendAccount` | `unsuspend` | |
@@ -201,11 +201,10 @@ leaves the service Pending with no order id, although the partner was charged. P
 Create again must return that order, not buy a second one; so must two Creates of one service
 running at once. Hence:
 
-1. **One key per service, saved before anything is ordered.** `vpnhoodpartner_idempotencyKey()`
-   takes a named lock on the service in this WHMCS's database, reads the `idempotencyKey`
-   property, creates and saves one only if absent, and reads it back. If it cannot be saved,
-   nothing is ordered. Every Create of the service sends that key, so the Hub buys once and
-   answers every repeat with the same order (`replayed: true`).
+1. **One key and brand per order, saved before anything is sent.** `vpnhoodpartner_orderIntent()`
+   takes a named lock on the service, saves the intent and reads it back. A repeat uses the same
+   key and brand even if the product was edited. Keys created by earlier connectors keep the
+   implicit default. An explicit replacement, Terminate or Refund clears the intent.
 2. **Terminate clears the key**, so a Create after Terminate is an intentional new purchase.
    A Create under a key whose order is already terminated upstream gets `409 key_spent`.
 3. **What the Hub supports** comes from its `X-Vpnhood-Hub-Features` header, recorded by
@@ -243,8 +242,9 @@ the Hub itself never answered it and the connector can repeat the request (`wort
    restarting behind the proxy, a timeout at the proxy), **or the exchange was cut off** (nothing
    came back, a reset, an answer cut short: `INTERRUPTED_ERRORS`): the Hub may
    have run it, so only an action it answers the same when repeated: reads, `renew`, `refund`,
-   `terminate` (`REPEATABLE_ACTIONS`), and `order` / `linkOrder` when the request carries the
-   service's `idempotencyKey` and the Hub advertises `idempotency-v1`. Not `suspend` or
+   `terminate` (`REPEATABLE_ACTIONS`), and `order` / `linkOrder` and their branded
+   `orderForBrand` / `linkOrderForBrand` when the request carries the service's
+   `idempotencyKey` and the Hub advertises `idempotency-v1` (`KEYED_ACTIONS`). Not `suspend` or
    `unsuspend`: a late repeat could undo the opposite action taken meanwhile.
 
 Never again: the Hub's own error (its JSON envelope, any status), a 4xx page, any other cURL
@@ -260,7 +260,7 @@ the activity log; when both attempts fail, the error ends with "(tried twice, 3 
 `POST <hub>/modules/addons/vpnhoodpartnerhub/api.php`, JSON body `{ "action", ... }`,
 headers `X-Vpnhood-Key`, `X-Vpnhood-Secret`. Response envelope:
 `{ "success": true, "data": {...} }` or `{ "success": false, "error": "...", "code"?: "...", "details"?: {...} }`,
-and the header `X-Vpnhood-Hub-Features` (comma-separated; `idempotency-v1`) on every response
+and the header `X-Vpnhood-Hub-Features` (comma-separated; `idempotency-v1`, `brands-v1`) on every response
 of a Hub that has them. `HubClient::call` unwraps `data` and throws `HubApiException` on
 `success=false` (with `code`, `details`, the HTTP status, and whether the Hub itself answered).
 
@@ -268,8 +268,10 @@ of a Hub that has them. `HubClient::call` unwraps `data` and throws `HubApiExcep
 |--------|----------------|-----------------|
 | `getBalance` | — | `clientId, balance, currency` |
 | `getProducts` | — | `products[] { downstreamRef, name, paymentType, allowMultipleQuantities, billingCycleMonths, availableCycles }` |
+| `getBrands` | — | `ownBrandName`, `defaultBrandId`, `brands[] { brandId, name }` (the reseller's grants only) |
 | `order` | `downstreamRef`, `billingCycle?`, `quantity?`, `customerReference?`, `idempotencyKey?`, `confirmNewPurchase?` | `replayed`, `keys[] { upstreamOrderId, customerReference, deliveryType, accessTokenId + accessCode \| csv }` |
 | `linkOrder` | `idempotencyKey`, `upstreamOrderId`, `downstreamRef`, `billingCycle?`, `customerReference?` | as `order`, plus `linked: true` |
+| `orderForBrand` / `linkOrderForBrand` | same as `order` / `linkOrder`, plus explicit `brandId` | same as their corresponding default-brand actions |
 | `renew` | `upstreamOrderId` | `status` (`renewed`, or `current` when a full cycle is already paid), `nextDueDate` |
 | `suspend` | `upstreamOrderId`, `suspendReason?` | `status` |
 | `unsuspend` / `terminate` / `cancel` | `upstreamOrderId` | `status` |
@@ -278,8 +280,13 @@ of a Hub that has them. `HubClient::call` unwraps `data` and throws `HubApiExcep
 | `getAccessCode` | `upstreamOrderId` | `deliveryType`, `accessTokenId + accessCode` or `csv` |
 | `getTransactions` | — | `transactions[]` |
 
+Before an explicit brand purchase or link, the connector confirms live support with `getBrands`.
+It uses the brand-specific action so that a Hub on an older build rejects it before placing an
+order, including if a rollback happened after the probe. The default-brand actions retain their
+previous behavior for existing products without a brand setting.
+
 `idempotencyKey` (1-64 characters: letters, digits, `.`, `-`, `_`; case-sensitive) buys exactly
-one unit, once: `quantity` must be 1, and a repeat with a different product, cycle or
+one unit, once: `quantity` must be 1, and a repeat with a different product, cycle, brand or
 `customerReference` is refused. The error `code`s the connector acts on:
 
 | `code` | HTTP | Meaning |
@@ -329,6 +336,7 @@ WHMCS keeps them as admin-only product custom fields, created on first save:
   installs when support has to name a key.
 - `isDefaultKey` — `yes` on the client's first key (parity with the Hub's store module).
 - `idempotencyKey` — sent with every Create of the service; cleared by Terminate and Refund.
+- `hubOrderIntent` — the brand and its accompanying `idempotencyKey`, saved before the first request.
 - `hubReconcile`, `hubLinkOrderId`, `hubConfirmNewPurchase` — the reconcile panel's state and
   the admin's choice; cleared by the Create that acts on them.
 

@@ -109,6 +109,18 @@ price. For each one:
 The sync only ever **adds**. Products you already have are never modified, re-priced, or
 removed, so it is safe to re-run whenever VpnHood offers you something new.
 
+### Brands: whose apps a product's codes work in
+
+A premium code works only in the apps of its brand. Your provider grants your reseller account
+the brands you can sell, including the provider's default brand when granted. The same brand
+can be granted to several resellers. Choose a **Brand** on each product's **Module Settings** tab.
+Existing products with a blank setting continue to use the provider's default when your account
+is eligible for it.
+
+On the sync page, the **Brand** buttons choose which brand's products the page lists and
+creates. The same upstream product can exist once for each granted brand. New products created
+for a named brand include the brand in their name. Sync leaves existing products as configured.
+
 ### Or create a product by hand
 
 1. Go to **System Settings → Products/Services** and create a product at *your* price.
@@ -116,6 +128,8 @@ removed, so it is safe to re-run whenever VpnHood offers you something new.
    - **Module Name**: `VpnHood! Partner Connector` (`vpnhoodpartner`).
    - **Upstream Product**: pick from the dropdown — it lists exactly the products VpnHood
      mapped to your account (each label shows its available billing cycles).
+   - **Brand**: a brand your reseller account can sell. For in-app purchases, choose the named
+     brand that matches the app's **Brand ID** (see *Brands* above).
    - Choose **Automatically setup the product as soon as the first payment is received**, as
      the sync does. Otherwise a paid order waits for you to accept it by hand, or credit is
      spent on orders nobody has paid for.

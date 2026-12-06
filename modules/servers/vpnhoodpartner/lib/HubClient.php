@@ -21,6 +21,10 @@ class HubClient
     private string $apiKey;
     private string $apiSecret;
     private bool $insecure;
+    private ?array $lastFeatures = null;
+
+    /** The Hub lists the partner's brands (getBrands) and gives an order's keys the brand it names. */
+    public const FEATURE_BRANDS = 'brands-v1';
 
     private const API_PATH = '/modules/addons/vpnhoodpartnerhub/api.php';
 
@@ -59,17 +63,17 @@ class HubClient
      * Actions the Hub answers the same when they come twice, so a request that may have run is
      * safe to send again: reads; renew answers `current` while a cycle is paid (Hub 1.2.25);
      * refund answers from the credit already returned (Hub 1.2.10); terminate is final. Not
-     * suspend or unsuspend: a late repeat could undo the opposite action taken meanwhile. order
-     * and linkOrder are KEYED_ACTIONS. An action in neither list is never sent again once it may
+     * suspend or unsuspend: a late repeat could undo the opposite action taken meanwhile. The
+     * order actions are KEYED_ACTIONS. An action in neither list is never sent again once it may
      * have reached the Hub.
      */
     private const REPEATABLE_ACTIONS = ['getBalance', 'getProducts', 'getBrands', 'renew', 'refund', 'terminate'];
 
     /**
      * Orders: a repeat returns the first order only when it carries the service's idempotency key
-     * and the Hub advertises idempotency-v1.
+     * and the Hub advertises idempotency-v1. The branded actions take the same key.
      */
-    private const KEYED_ACTIONS = ['order', 'linkOrder'];
+    private const KEYED_ACTIONS = ['order', 'linkOrder', 'orderForBrand', 'linkOrderForBrand'];
 
     /**
      * @param bool $secure   When the base URL has no scheme, choose https (true) or http (false).
@@ -341,7 +345,7 @@ class HubClient
      */
     public function supports(string $feature): bool
     {
-        $stored = $this->storedFeatures();
+        $stored = $this->lastFeatures ?? $this->storedFeatures();
         return $stored !== null && in_array($feature, $stored, true);
     }
 
@@ -363,6 +367,7 @@ class HubClient
     private function recordFeatures(string $header): void
     {
         $features = array_values(array_filter(array_map('trim', explode(',', $header)), 'strlen'));
+        $this->lastFeatures = $features;
         if ($this->storedFeatures() === $features) {
             return;
         }
@@ -381,6 +386,47 @@ class HubClient
     private function fingerprint(): string
     {
         return hash('sha256', $this->endpoint . "\0" . $this->apiKey);
+    }
+
+    /** Returns the live brand contract, or null for a Hub that does not offer it. */
+    public function brands(): ?array
+    {
+        try {
+            $data = $this->call('getBrands');
+        } catch (HubApiException $e) {
+            if ($e->hubAnswered() && $e->getHttpStatus() === 404 && !$this->supports(self::FEATURE_BRANDS)) {
+                return null;
+            }
+            throw $e;
+        }
+
+        $defaultBrandId = $data['defaultBrandId'] ?? null;
+        if (!$this->supports(self::FEATURE_BRANDS) || !is_string($defaultBrandId) || trim($defaultBrandId) === '') {
+            return null;
+        }
+        return $data;
+    }
+
+    /** Place or link an order. Older Hubs recognize only the actions for an implicit default. */
+    public function order(array $request, ?int $linkOrderId): array
+    {
+        $branded = ($request['brandId'] ?? '') !== '';
+        if ($branded) {
+            try {
+                $catalog = $this->brands();
+            } catch (HubApiException $e) {
+                throw new Exception('Could not verify the Hub’s brand support. No order was sent. ' . $e->getMessage(), 0, $e);
+            }
+            if ($catalog === null || !$this->supports(self::FEATURE_IDEMPOTENCY)) {
+                throw new Exception('The Hub cannot safely provision this brand yet. No order was sent.');
+            }
+        }
+
+        if ($linkOrderId !== null) {
+            return $this->call($branded ? 'linkOrderForBrand' : 'linkOrder',
+                $request + ['upstreamOrderId' => $linkOrderId]);
+        }
+        return $this->call($branded ? 'orderForBrand' : 'order', $request);
     }
 
     /** A short, single-line, tag-stripped snippet of a raw response body for error messages. */

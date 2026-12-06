@@ -94,6 +94,10 @@ function vpnhoodpartner_ConfigOptions(array $params = []): array
             }
             $options[$ref] = $label;
         }
+        $savedRef = vpnhoodpartner_savedOption($params, 'configoption1');
+        if ($savedRef !== '' && !isset($options[$savedRef])) {
+            $options[$savedRef] = 'Saved product #' . $savedRef . ' — unavailable';
+        }
 
         $field = [
             'FriendlyName' => 'Upstream Product',
@@ -108,19 +112,70 @@ function vpnhoodpartner_ConfigOptions(array $params = []): array
         // state in every case, so a missing banner is never silent/ambiguous.
         $field['Description'] .= vpnhoodpartner_cycleNotice($params, $cyclesByRef, $payTypeByRef, $allowQtyByRef);
 
-        return ['downstreamRef' => $field];
+        return ['downstreamRef' => $field, 'brandId' => vpnhoodpartner_brandField($params, $hub)];
     } catch (Exception $e) {
         logModuleCall('vpnhoodpartner', __FUNCTION__, $params, $e->getMessage(), $e->getTraceAsString());
+        $savedRef = vpnhoodpartner_savedOption($params, 'configoption1');
         return [
-            'error' => [
-                'FriendlyName' => 'VpnHood! Partner Connector',
-                'Type'         => 'none',
-                'Description'  => "<div class='alert alert-danger' style='margin-bottom:0;'>Could not load upstream"
-                    . ' products: ' . htmlspecialchars($e->getMessage())
-                    . '. Check <b>System Settings → Addon Modules → VpnHood! Partner Connector Configuration</b>.</div>',
+            'downstreamRef' => [
+                'FriendlyName' => 'Upstream Product',
+                'Type'         => 'dropdown',
+                'Options'      => [$savedRef => $savedRef !== '' ? 'Saved product #' . $savedRef : 'Unavailable'],
+                'Description'  => 'Could not load upstream products: ' . htmlspecialchars($e->getMessage()),
+                'Default'      => '',
             ],
+            'brandId' => vpnhoodpartner_brandField($params, null),
         ];
     }
+}
+
+/**
+ * WHMCS does not always supply the product's options while rendering Module Settings.
+ * Keep the stored value in the dropdown so an outage or grant change cannot replace it on Save.
+ */
+function vpnhoodpartner_savedOption(array $params, string $name): string
+{
+    $productId = (int) ($params['pid'] ?? ($_REQUEST['id'] ?? 0));
+    return trim((string) ($productId > 0
+        ? Capsule::table('tblproducts')->where('id', $productId)->value($name)
+        : ($params[$name] ?? '')));
+}
+
+function vpnhoodpartner_brandField(array $params, ?HubClient $hub): array
+{
+    $saved = vpnhoodpartner_savedOption($params, 'configoption2');
+    $options = ['' => 'Use the provider’s default brand'];
+    $description = 'Choose the brand of the apps that will accept this product’s keys.';
+    try {
+        $catalog = $hub?->brands();
+        if ($catalog !== null) {
+            foreach ($catalog['brands'] ?? [] as $brand) {
+                $options[(string) $brand['brandId']] = (string) $brand['name'];
+            }
+            $default = (string) $catalog['defaultBrandId'];
+            if (isset($options[$default])) {
+                $options[''] = 'Use the provider’s default brand (' . $options[$default] . ')';
+            } elseif ($saved === '') {
+                $options[''] = 'Provider default (unavailable)';
+            } else {
+                unset($options['']);
+            }
+        }
+    } catch (Exception $e) {
+        logModuleCall('vpnhoodpartner', __FUNCTION__, [], $e->getMessage());
+        $description = 'Could not load brands from the Hub. The saved selection is preserved.';
+    }
+    if (!isset($options[$saved])) {
+        $options[$saved] = 'Saved brand (' . $saved . ') — unavailable';
+    }
+
+    return [
+        'FriendlyName' => 'Brand',
+        'Type'         => 'dropdown',
+        'Options'      => $options,
+        'Description'  => $description,
+        'Default'      => '',
+    ];
 }
 
 /** Human label for a billing cycle length in months. */
@@ -331,6 +386,8 @@ function vpnhoodpartner_CreateAccount(array $params): string
 
         $hub = HubClient::fromConfig();
         $serviceId = (int) $params['serviceid'];
+        $intent = vpnhoodpartner_orderIntent($params);
+        $brandId = $intent['brandId'];
 
         $request = [
             'downstreamRef'     => (string) $params['configoption1'],
@@ -340,19 +397,18 @@ function vpnhoodpartner_CreateAccount(array $params): string
             'billingCycle'      => strtolower(str_replace(['-', ' '], '', trim((string) ($params['model']->billingcycle ?? '')))),
             'quantity'          => 1,
             'customerReference' => (string) $serviceId,
-            'idempotencyKey'    => vpnhoodpartner_idempotencyKey($params),
+            'idempotencyKey'    => $intent['key'],
         ];
+        if ($brandId !== '') {
+            $request['brandId'] = $brandId;
+        }
 
         // Set on the Module tab after the Hub asked to reconcile (see AdminServicesTabFields).
         $linkOrderId = vpnhoodpartner_property($serviceId, 'hubLinkOrderId');
-        if ($linkOrderId !== '') {
-            $data = $hub->call('linkOrder', $request + ['upstreamOrderId' => (int) $linkOrderId]);
-        } else {
-            if (vpnhoodpartner_property($serviceId, 'hubConfirmNewPurchase') === 'yes') {
-                $request['confirmNewPurchase'] = true;
-            }
-            $data = $hub->call('order', $request);
+        if ($linkOrderId === '' && vpnhoodpartner_property($serviceId, 'hubConfirmNewPurchase') === 'yes') {
+            $request['confirmNewPurchase'] = true;
         }
+        $data = $hub->order($request, $linkOrderId !== '' ? (int) $linkOrderId : null);
 
         if (empty($data['keys'][0])) {
             throw new Exception('Upstream order returned no key.');
@@ -398,26 +454,41 @@ function vpnhoodpartner_CreateAccount(array $params): string
 }
 
 /**
- * This service's idempotency key: created once and saved BEFORE any order is sent, under a
- * lock on the service, so every Create of it — concurrent ones included — sends the same key.
- * If it cannot be saved, nothing is ordered.
+ * Record the brand together with its key before the first request. A pre-upgrade key was always
+ * unbranded. A new key requires its matching intent record, including after a partial save.
  *
- * @throws Exception
+ * @return array{key: string, brandId: string}
  */
-function vpnhoodpartner_idempotencyKey(array $params): string
+function vpnhoodpartner_orderIntent(array $params): array
 {
     $serviceId = (int) $params['serviceid'];
-    return vpnhoodpartner_withServiceLock($serviceId, function () use ($params, $serviceId): string {
+    return vpnhoodpartner_withServiceLock($serviceId, function () use ($params, $serviceId): array {
         $key = vpnhoodpartner_property($serviceId, 'idempotencyKey');
         if ($key === '') {
-            $params['model']->serviceProperties->save(['idempotencyKey' => bin2hex(random_bytes(16))]);
+            $newKey = 'v2-' . bin2hex(random_bytes(16));
+            $intent = ['key' => $newKey, 'brandId' => trim((string) ($params['configoption2'] ?? ''))];
+            // Write the intent first. If saving its key fails, no request has left this checkout.
+            $params['model']->serviceProperties->save(['hubOrderIntent' => json_encode($intent, JSON_THROW_ON_ERROR)]);
+            $params['model']->serviceProperties->save(['idempotencyKey' => $newKey]);
             $key = vpnhoodpartner_property($serviceId, 'idempotencyKey');
-            if ($key === '') {
-                throw new Exception('Could not save the idempotency key of this service; nothing was ordered.');
+            if ($key !== $newKey) {
+                throw new Exception('Could not save the order key of this service. No order was sent.');
             }
         }
-        return $key;
+        return vpnhoodpartner_decodeOrderIntent($key, vpnhoodpartner_property($serviceId, 'hubOrderIntent'));
     });
+}
+
+function vpnhoodpartner_decodeOrderIntent(string $key, string $stored): array
+{
+    if (strncmp($key, 'v2-', 3) !== 0) {
+        return ['key' => $key, 'brandId' => ''];
+    }
+    $intent = json_decode($stored, true);
+    if (($intent['key'] ?? null) !== $key || !is_string($intent['brandId'] ?? null)) {
+        throw new Exception('The saved order is missing its original brand. No order was sent.');
+    }
+    return $intent;
 }
 
 /**
@@ -427,9 +498,8 @@ function vpnhoodpartner_idempotencyKey(array $params): string
 function vpnhoodpartner_rotateIdempotencyKey(array $params): void
 {
     $serviceId = (int) $params['serviceid'];
-    vpnhoodpartner_withServiceLock($serviceId, function () use ($params): string {
-        $params['model']->serviceProperties->save(['idempotencyKey' => bin2hex(random_bytes(16))]);
-        return '';
+    vpnhoodpartner_withServiceLock($serviceId, function () use ($params): void {
+        vpnhoodpartner_clearProperties($params, ['idempotencyKey', 'hubOrderIntent']);
     });
 }
 
@@ -438,7 +508,7 @@ function vpnhoodpartner_rotateIdempotencyKey(array $params): void
  *
  * @throws Exception when another Create of the service holds it for 10 s
  */
-function vpnhoodpartner_withServiceLock(int $serviceId, callable $work): string
+function vpnhoodpartner_withServiceLock(int $serviceId, callable $work): mixed
 {
     $lock = 'vhpartner-' . md5(Capsule::connection()->getDatabaseName() . "\0service\0" . $serviceId);
     $acquired = Capsule::connection()->selectOne('SELECT GET_LOCK(?, 10) AS acquired', [$lock])->acquired;
@@ -568,7 +638,7 @@ function vpnhoodpartner_TerminateAccount(array $params): string
     $result = vpnhoodpartner_relayLifecycle($params, 'terminate');
     if ($result === 'success') {
         try {
-            vpnhoodpartner_clearProperties($params, ['idempotencyKey', 'hubReconcile', 'hubLinkOrderId', 'hubConfirmNewPurchase']);
+            vpnhoodpartner_clearProperties($params, ['idempotencyKey', 'hubOrderIntent', 'hubReconcile', 'hubLinkOrderId', 'hubConfirmNewPurchase']);
         } catch (Throwable $e) {
             logModuleCall('vpnhoodpartner', __FUNCTION__, $params, $e->getMessage(), $e->getTraceAsString());
         }
@@ -614,7 +684,7 @@ function vpnhoodpartner_Refund(array $params): string
                 throw new Exception((string) ($result['message'] ?? 'UpdateClientProduct failed'));
             }
         }
-        vpnhoodpartner_clearProperties($params, ['idempotencyKey', 'hubReconcile', 'hubLinkOrderId', 'hubConfirmNewPurchase']);
+        vpnhoodpartner_clearProperties($params, ['idempotencyKey', 'hubOrderIntent', 'hubReconcile', 'hubLinkOrderId', 'hubConfirmNewPurchase']);
     } catch (Throwable $e) {
         logModuleCall('vpnhoodpartner', __FUNCTION__, $params, $e->getMessage(), $e->getTraceAsString());
         return "VpnHood Partner Error: VpnHood refunded order #{$upstreamOrderId} ({$amount} returned to your credit), but"
