@@ -131,9 +131,14 @@ function vpnhoodpartnerconfig_upgrade($vars)
 {
     $from = isset($vars['version']) ? (string) $vars['version'] : '0.0.0';
 
-    // if (version_compare($from, '1.1.0', '<')) { ... }
-
-    unset($from); // nothing to migrate yet — 1.0.0 is the first public release
+    // hooks.php came in 1.2.1, and WHMCS loads it only for addons in the hook list it writes at
+    // activation: an addon activated earlier gets on it here, as by Save Changes on its Configure form.
+    if (version_compare($from, '1.2.10', '<')) {
+        require_once ROOTDIR . '/includes/modulefunctions.php';
+        if (function_exists('rebuildAddonHookCache')) { // WHMCS's own, undocumented
+            rebuildAddonHookCache();
+        }
+    }
 }
 
 // ---------------------------------------------------------------- CSRF helpers

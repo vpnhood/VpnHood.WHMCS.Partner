@@ -70,7 +70,8 @@ releases on push. Details in `docs/DEVELOPMENT.md` → *Versioning* / *Releasing
 - Release workflow: `.github/workflows/release.yml`, launched by `_publish.ps1`
 - Module: `modules/servers/vpnhoodpartner/`
 - Hub connection settings + product-sync admin page: `modules/addons/vpnhoodpartnerconfig/`
-  (its `hooks.php` runs the daily update check and ticket IP clearing)
+  (its `hooks.php` runs the daily update check, ticket IP clearing, and the cron's repeat of a
+  Create the Hub did not answer)
 - Update panel on the admin home page: `modules/widgets/vpnhoodupdates.php`
 - Hub HTTP client: `modules/servers/vpnhoodpartner/lib/HubClient.php`
 - Client-area templates: `modules/servers/vpnhoodpartner/templates/`

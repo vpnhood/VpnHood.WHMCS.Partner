@@ -35,6 +35,60 @@ add_hook('DailyCronJob', 1, function () {
 });
 
 /**
+ * AfterCronJob: create again each service whose order the Hub did not answer, until the time its
+ * first failure set (vpnhoodpartner_scheduleRetry). Only while it is Pending and its invoice is not
+ * refunded or cancelled. Its order keeps the same key, so a repeat never buys twice.
+ *
+ * A try the Hub does not answer ends the run: the next ones would wait for it as long, up to a
+ * minute each. The order is random, so one service that always fails does not hold up the others.
+ */
+function vpnhoodpartnerconfig_createWaitingServices(): void
+{
+    try {
+        $waiting = \WHMCS\Database\Capsule::table('tblcustomfields as f')
+            ->join('tblcustomfieldsvalues as v', 'v.fieldid', '=', 'f.id')
+            ->join('tblhosting as h', 'h.id', '=', 'v.relid')
+            ->leftJoin('tblorders as o', 'o.id', '=', 'h.orderid')
+            ->leftJoin('tblinvoices as i', 'i.id', '=', 'o.invoiceid')
+            ->where('f.type', 'product')
+            ->whereRaw("LOWER(SUBSTRING_INDEX(f.fieldname, '|', 1)) = 'hubretryuntil'")
+            ->where('v.value', '>', gmdate('Y-m-d H:i'))
+            ->where('h.domainstatus', 'Pending')
+            ->whereRaw("COALESCE(i.status, '') NOT IN ('Refunded', 'Cancelled')")
+            ->inRandomOrder()->pluck('h.id');
+        foreach ($waiting as $serviceId) {
+            $result = localAPI('ModuleCreate', ['serviceid' => $serviceId]);
+            if (($result['result'] ?? '') === 'success') {
+                vpnhoodpartnerconfig_sendWelcomeEmail((int) $serviceId);
+            } elseif (vpnhoodpartner_property((int) $serviceId, 'hubRetryUntil') !== '') { // ModuleCreate loaded it
+                return; // still no answer: the next cron run tries again
+            }
+        }
+    } catch (\Throwable $e) {
+        logActivity('VpnHood Partner Connector: the services waiting for the Hub could not be created: ' . $e->getMessage());
+    }
+}
+
+/** WHMCS sends a product's welcome email when it creates a paid service itself, but not after ModuleCreate. */
+function vpnhoodpartnerconfig_sendWelcomeEmail(int $serviceId): void
+{
+    $template = (string) \WHMCS\Database\Capsule::table('tblhosting as h')
+        ->join('tblproducts as p', 'p.id', '=', 'h.packageid')
+        ->join('tblemailtemplates as t', 't.id', '=', 'p.welcomeemail')
+        ->where('h.id', $serviceId)->value('t.name');
+    if ($template === '') {
+        return; // the product has none
+    }
+    $result = localAPI('SendEmail', ['messagename' => $template, 'id' => $serviceId]);
+    if (($result['result'] ?? '') !== 'success') {
+        logActivity('VpnHood Partner Connector: the welcome email could not be sent: ' . ($result['message'] ?? 'no reason given')
+            . " - Service ID: $serviceId");
+    }
+}
+
+add_hook('AfterCronJob', 1, 'vpnhoodpartnerconfig_createWaitingServices');
+
+/**
  * Clear Ticket IP Addresses (this addon's option, off while unset): while it is on, WHMCS keeps no
  * IP address on tickets. WHMCS records the client's IP on the message that opens a ticket from the
  * client area (`tbltickets.ipaddress`) and shows it under that message, to the client and in the

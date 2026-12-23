@@ -29,6 +29,9 @@ use WHMCS\Database\Capsule;
 use WHMCS\Module\Server\VpnHoodPartner\HubApiException;
 use WHMCS\Module\Server\VpnHoodPartner\HubClient;
 
+/** How long the cron goes on creating a service whose order the Hub did not answer. */
+const VPNHOODPARTNER_RETRY_HOURS = 72;
+
 function vpnhoodpartner_MetaData(): array
 {
     return [
@@ -366,10 +369,13 @@ function vpnhoodpartner_cycleNotice(array $params, array $cyclesByRef, array $pa
  * timeout, or concurrently — returns the order the Hub already placed instead of buying a second
  * one. That holds only against a Hub that advertises idempotency-v1; an older Hub ignores the
  * key and buys again, and the error messages say which of the two this is.
+ *
+ * A Create the Hub did not answer is repeated by the cron (vpnhoodpartner_scheduleRetry).
  */
 function vpnhoodpartner_CreateAccount(array $params): string
 {
     $hub = null;
+    $request = [];
     try {
         // "Allow Multiple Quantities" creates one WHMCS service with quantity N (the
         // customer pays N× the price), but this connector stores exactly one upstream
@@ -426,7 +432,7 @@ function vpnhoodpartner_CreateAccount(array $params): string
             'accessCode'      => $key['accessCode'] ?? '',
             'accessTokenId'   => $key['accessTokenId'] ?? '',
         ]);
-        vpnhoodpartner_clearProperties($params, ['hubReconcile', 'hubLinkOrderId', 'hubConfirmNewPurchase']);
+        vpnhoodpartner_clearProperties($params, ['hubReconcile', 'hubLinkOrderId', 'hubConfirmNewPurchase', 'hubRetryUntil']);
 
         // TODO: drop in the next release, with the hub's vpnhoodstore: nothing reads isDefaultKey
         // since the IAP module's keyring (vpnhoodiap 1.2.0); only tests assert it.
@@ -449,7 +455,36 @@ function vpnhoodpartner_CreateAccount(array $params): string
         if ($e instanceof HubApiException) {
             vpnhoodpartner_rememberReconcile($params, $e);
         }
-        return 'VpnHood Partner Error: ' . vpnhoodpartner_createErrorMessage($e, $hub);
+        $retryUntil = vpnhoodpartner_scheduleRetry($params, $hub !== null && $hub->canOrderLater($request, $e));
+        return 'VpnHood Partner Error: ' . vpnhoodpartner_createErrorMessage($e, $hub, $retryUntil);
+    }
+}
+
+/**
+ * After a failed Create: the UTC time until which the cron creates this service again by itself
+ * (vpnhoodpartnerconfig_createWaitingServices), or '' when it does not. The first failure that may
+ * pass sets the time and later ones keep it; a failure that will not pass ends it.
+ */
+function vpnhoodpartner_scheduleRetry(array $params, bool $mayPass): string
+{
+    // The cron's part is in the addon's hooks.php, which WHMCS loads only for addons in its hook list.
+    if (!function_exists('vpnhoodpartnerconfig_createWaitingServices') || (string) $params['model']->domainstatus !== 'Pending') {
+        return '';
+    }
+    try {
+        if (!$mayPass) {
+            vpnhoodpartner_clearProperties($params, ['hubRetryUntil']);
+            return '';
+        }
+        $until = vpnhoodpartner_property((int) $params['serviceid'], 'hubRetryUntil');
+        if ($until === '') {
+            $until = gmdate('Y-m-d H:i', time() + VPNHOODPARTNER_RETRY_HOURS * 3600);
+            $params['model']->serviceProperties->save(['hubRetryUntil' => $until]);
+        }
+        return $until > gmdate('Y-m-d H:i') ? $until : '';
+    } catch (Throwable $e) {
+        logModuleCall('vpnhoodpartner', __FUNCTION__, $params, $e->getMessage(), $e->getTraceAsString());
+        return '';
     }
 }
 
@@ -570,13 +605,17 @@ function vpnhoodpartner_rememberReconcile(array $params, HubApiException $e): vo
 }
 
 /**
- * What the admin reads after a failed Create. Whether pressing Create again is safe depends on
- * the Hub: only one that advertises idempotency-v1 returns the first order to a repeat — an
- * older Hub charges again.
+ * What the admin reads after a failed Create: that the cron repeats it ($retryUntil, UTC), or else
+ * whether pressing Create again is safe. That depends on the Hub: only one that advertises
+ * idempotency-v1 returns the first order to a repeat — an older Hub charges again.
  */
-function vpnhoodpartner_createErrorMessage(Exception $e, ?HubClient $hub): string
+function vpnhoodpartner_createErrorMessage(Exception $e, ?HubClient $hub, string $retryUntil = ''): string
 {
     $message = $e->getMessage();
+    if ($retryUntil !== '') {
+        return $message . ' — WHMCS tries again by itself each time its cron runs, until ' . $retryUntil
+            . ' UTC. Pressing Create tries at once. You are never charged twice.';
+    }
     if (!$e instanceof HubApiException || $hub === null) {
         return $message;
     }

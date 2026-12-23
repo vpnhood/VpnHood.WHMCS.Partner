@@ -75,6 +75,9 @@ class HubClient
      */
     private const KEYED_ACTIONS = ['order', 'linkOrder', 'orderForBrand', 'linkOrderForBrand'];
 
+    /** The Hub's "not yet": a request with this key, or another action of this account, still runs there. */
+    private const STILL_RUNNING = ['in_progress', 'initializing'];
+
     /**
      * @param bool $secure   When the base URL has no scheme, choose https (true) or http (false).
      * @param bool $insecure DEV ONLY: skip TLS certificate verification (self-signed/loopback Hub).
@@ -239,8 +242,11 @@ class HubClient
         if ($status >= 400 && $status < 500) {
             return false;
         }
+        // A connection error still counts here: after a lost answer, it is what the retry met.
         $curlError = $e->getCurlError();
-        $transient = $curlError !== 0 ? in_array($curlError, self::INTERRUPTED_ERRORS, true) : $status >= 500;
+        $transient = $curlError !== 0
+            ? in_array($curlError, [...self::INTERRUPTED_ERRORS, ...self::PRE_REQUEST_ERRORS], true)
+            : $status >= 500;
         if (!$transient) {
             return false;
         }
@@ -249,6 +255,21 @@ class HubClient
             return is_string($key) && $key !== '' && $this->supports(self::FEATURE_IDEMPOTENCY);
         }
         return in_array($action, self::REPEATABLE_ACTIONS, true);
+    }
+
+    /**
+     * Whether an order() that failed with $e is worth sending again later as it is: the Hub never
+     * answered it, or is still working on it, and a repeat cannot buy twice.
+     */
+    public function canOrderLater(array $request, Exception $e): bool
+    {
+        // order() checks the brand first and wraps that failure: nothing was ordered yet.
+        $brandCheck = $e->getPrevious();
+        if ($brandCheck instanceof HubApiException) {
+            return $this->worthRetry('getBrands', [], $brandCheck);
+        }
+        return $e instanceof HubApiException
+            && ($this->worthRetry('order', $request, $e) || in_array($e->getErrorCode(), self::STILL_RUNNING, true));
     }
 
     /**

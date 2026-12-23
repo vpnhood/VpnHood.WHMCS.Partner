@@ -26,7 +26,8 @@ modules/
   addons/vpnhoodpartnerconfig/
     vpnhoodpartnerconfig.php   global Hub connection settings (URL, key, secret)
                                + the addon page: upstream product sync
-    hooks.php                  the daily update check, ticket IP clearing
+    hooks.php                  the daily update check, ticket IP clearing, and the cron's
+                               repeat of a Create the Hub did not answer
     vhcontract.json            names the module, its package and its repo for the update panel
   widgets/
     vpnhoodupdates.php         the admin home page's VpnHood! Modules panel
@@ -255,6 +256,35 @@ the activity log; when both attempts fail, the error ends with "(tried twice, 3 
 `wasSent()` is true if either attempt may have reached the Hub. Test:
 `VpnHood.WHMCS/tests/integration/connector-retry.test.sh`, against a fake Hub on the dev box.
 
+## A Create the Hub did not answer is repeated by the cron
+
+When the retry above fails too, the service stays Pending, and the partner's own cron creates it
+again until the Hub answers, for 72 hours (`VPNHOODPARTNER_RETRY_HOURS`):
+
+1. **Which failures.** `HubClient::canOrderLater`: those `worthRetry` finds safe to repeat, and the
+   Hub's `in_progress` / `initializing` ("not yet"). The brand check before a branded order counts
+   too: the order was never sent. Any answer that is a "no" ends the wait, as does success.
+2. **What is stored.** `vpnhoodpartner_scheduleRetry` saves the end time once, at the first such
+   failure (`hubRetryUntil`, UTC), and the error message, which WHMCS shows in the Module Queue,
+   names it. Later failures keep it, so a service has 72 hours in all, and a Create that fails after
+   that starts no new wait.
+3. **Who does it.** `vpnhoodpartnerconfig_createWaitingServices` (the addon's `hooks.php`,
+   `AfterCronJob`) runs `ModuleCreate` for each waiting service that is still Pending and whose
+   invoice is not Refunded or Cancelled. Every try sends the service's own `idempotencyKey`, so it
+   is one purchase. A try the Hub does not answer ends the run, as each may take up to a minute;
+   the services come in random order, so one that always fails cannot hold up the others.
+4. **The welcome email.** WHMCS sends it when it creates a service at payment, not after
+   `ModuleCreate`, so the hook sends the product's own.
+5. **Only where the hook runs.** WHMCS loads `hooks.php` only for addons in its hook list. Without
+   it, nothing is stored and the message does not promise a retry. `vpnhoodpartnerconfig_upgrade()`
+   puts an addon activated before 1.2.1 on that list.
+
+An in-app purchase never waits here: the `vpnhoodiap` addon removes an order whose Create failed,
+and places a new one when the app asks again.
+
+Tests: `tests/unit/retry.test.php` here (`php tests/unit/retry.test.php`), and
+`tests/integration/connector-wait.test.sh` in **VpnHood.WHMCS**, on the dev WHMCS.
+
 ## Upstream Hub API contract (must match VpnHood.WHMCS)
 
 `POST <hub>/modules/addons/vpnhoodpartnerhub/api.php`, JSON body `{ "action", ... }`,
@@ -339,6 +369,8 @@ WHMCS keeps them as admin-only product custom fields, created on first save:
 - `hubOrderIntent` — the brand and its accompanying `idempotencyKey`, saved before the first request.
 - `hubReconcile`, `hubLinkOrderId`, `hubConfirmNewPurchase` — the reconcile panel's state and
   the admin's choice; cleared by the Create that acts on them.
+- `hubRetryUntil` — until when (UTC) the cron creates the service again; cleared by success and by
+  a refusal.
 
 (CSV/bulk delivery is not stored by the connector; it delivers a single access code.)
 
@@ -385,10 +417,11 @@ release deletes a module file, `unlink()` it there or partners keep running dead
 WHMCS calls it only when an admin opens **System Settings → Addon Modules**, so until a
 partner's admin does, the new code runs against the old data. The hub's addons call theirs from the cron instead (`AfterCronJob`
 → `<module>_runPendingUpgrade()`, VpnHood.WHMCS `docs/ARCHITECTURE.md`, "Versioning &
-releases"): give this addon the same in the release that brings its first migration. Its
+releases"). That needs `hooks.php` loaded, which is what this addon's first migration is about:
 `hooks.php` came in 1.2.1, and WHMCS loads it only for addons in its hook list, written at
-activation and rebuilt when an admin presses Save Changes on any addon's Configure form: an
-install activated earlier needs that one save (README, "Updating").
+activation and rebuilt when an admin presses Save Changes on any addon's Configure form.
+`_upgrade()` from before 1.2.10 rebuilds the list the same way (WHMCS's own
+`rebuildAddonHookCache()`).
 
 ## Releasing
 

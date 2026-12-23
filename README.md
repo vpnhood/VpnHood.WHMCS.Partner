@@ -69,8 +69,10 @@ VpnHood will give you:
 Download the new zip and repeat steps 1–3. Extracting over the top replaces the module files and
 leaves your settings, products and services untouched.
 
-Then open **System Settings → Addon Modules** once. WHMCS records the new version, and applies
-any upgrade the release needs, only when an admin opens that page.
+Then open **System Settings → Addon Modules** once, after every update. WHMCS records the new
+version, and applies any upgrade the release needs, only when an admin opens that page. The
+connector's scheduled work may depend on it: the daily update check, and trying a failed order
+again.
 
 **You will be told when an update exists.** The connector checks GitHub once a day and shows
 the result in a **VpnHood! Modules** panel on your WHMCS admin home page and on the connector's
@@ -79,11 +81,6 @@ available (with a link to it), and a warning if a package was only partly extrac
 VpnHood packages on the install do not fit each other. It never installs anything by itself —
 updating is always the steps above. The check needs outbound HTTPS to `api.github.com`; where
 that is blocked the panel simply says the check failed.
-
-If you installed the connector before 1.2.1, the daily check needs one more step, once: open
-**System Settings → Addon Modules**, click **Configure** next to **VpnHood Partner Connector
-Configuration** and **Save Changes** without changing anything. WHMCS starts running the
-connector's daily tasks only then; your settings stay as they are.
 
 ## Product setup
 
@@ -162,6 +159,18 @@ service's admin page under **Module Settings**. Those are the ids VpnHood recogn
 your own service and order ids mean nothing to them. VpnHood's side shows your service id
 as **your reference** next to its order id, so either side can find the other.
 
+### An order VpnHood did not answer is tried again by itself
+
+If your WHMCS cannot reach VpnHood when a customer pays, or the answer gets lost, the service
+stays **Pending** and the connector tries again each time your WHMCS cron runs (every 5 minutes on
+most installs), for **72 hours**. As soon as VpnHood answers, the service becomes Active and your
+customer gets the product's welcome email. You are charged once, however many tries it takes. The
+error in **Utilities → Module Queue** says until when it goes on.
+
+It stops earlier when VpnHood refuses the order (for example, your credit is too low), when you
+cancel the order, or when its invoice is refunded or cancelled. After 72 hours it is yours again:
+press **Create**, or refund your customer.
+
 ### Pressing Create again is safe
 
 Every service sends VpnHood the same one-time purchase key each time it is created. If a
@@ -209,8 +218,11 @@ that order's key without a charge; ordering a new key buys one.
 
 ## Troubleshooting
 
-- **"Connection to VpnHood Partner Hub failed"** – check the **Hub URL** in the addon
-  configuration and that it is reachable over HTTPS.
+- **"Connection to VpnHood Partner Hub failed"** – your server could not open a connection to
+  VpnHood. A short network fault passes by itself: the connector tries again for 72 hours. If it
+  keeps failing, check the **Hub URL** in the addon configuration and that your server reaches it
+  over HTTPS. "Resolving timed out" in the message points to your server's DNS, "Connection timed
+  out" to its network.
 - **"Invalid API credentials" / "suspended"** – verify your API Key/Secret and that your
   partner account is active with VpnHood.
 - **"Insufficient credit"** – top up your prepaid balance with VpnHood. Nothing was charged;
